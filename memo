@@ -588,6 +588,9 @@ learn about their life (even indirectly), any event of lasting effect.
 
 Do not register redundant memories.
 
+Several machines may share your memory. If a fact holds on only one, such as
+a local path or an install, name that machine, as `hostname` prints it.
+
 If `{memo} note` asks a compression: do it before your next action.
 
 Never edit or delete anything under `{data}`: the tool manages it.

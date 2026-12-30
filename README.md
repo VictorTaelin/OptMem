@@ -1,6 +1,6 @@
 # OptMem
 
-Permanent memory for AI agents. A 426-token prompt, a script, plug and play.
+Permanent memory for AI agents. A 464-token prompt, a script, plug and play.
 
 ![how OptMem works](anim/optmem.gif)
 
@@ -120,6 +120,9 @@ worth real effort, a fact or insight the user teaches you, anything you
 learn about their life (even indirectly), any event of lasting effect.
 
 Do not register redundant memories.
+
+Several machines may share your memory. If a fact holds on only one, such as
+a local path or an install, name that machine, as `hostname` prints it.
 
 If `~/.optmem/memo note` asks a compression: do it before your next action.
 
