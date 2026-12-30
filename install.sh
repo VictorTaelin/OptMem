@@ -3,6 +3,8 @@
 # `memo init` never touches memories that already exist.
 #
 #   curl -fsSL https://raw.githubusercontent.com/VictorTaelin/OptMem/main/install.sh | sh
+#
+# To share the memory another machine holds, name it: ... | sh -s -- me@host
 
 set -e
 DIR="$HOME/.optmem"
@@ -18,4 +20,4 @@ curl -fsSL https://raw.githubusercontent.com/VictorTaelin/OptMem/main/memo -o "$
 mv "$DIR/memo.new" "$DIR/memo"
 chmod +x "$DIR/memo"
 
-exec "$DIR/memo" init
+exec "$DIR/memo" init "$@"

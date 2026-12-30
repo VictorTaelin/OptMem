@@ -608,6 +608,124 @@ check(fingerprint(d) == before, "init modified an existing memory")
 r = run("wake")
 check(r.stdout.rstrip().endswith("You are awake."), "wake broke after re-init")
 
+# ---- one memory, several machines ------------------------------------
+
+# Two machines join a memory held by a third. `ssh` is a script here: it runs
+# the remote command in the host's HOME, which is all the tool asks of the
+# real one, and it can drop a connection before or after the command runs.
+if os.name != "nt":
+    net = tempfile.mkdtemp(prefix="optmem-net-")
+    src = open(MEMO, encoding="utf-8").read()
+    check(src.count("\nPATIENCE = 10 ") == 1, "PATIENCE moved: fix this test")
+    for who in ("hub", "a", "b", "c"):
+        os.makedirs(os.path.join(net, who, ".optmem"))
+        p = os.path.join(net, who, ".optmem", "memo")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(src.replace("\nPATIENCE = 10 ", "\nPATIENCE = 1 "))
+        os.chmod(p, 0o755)
+    with open(os.path.join(net, "ssh"), "w") as f:
+        f.write("""#!/bin/sh
+cd "%s"
+[ -e down ] && exit 255
+rm busy 2>/dev/null && exit 255
+for cmd; do :; done
+HOME="$PWD/hub" sh -c "$cmd"; code=$?
+rm lossy 2>/dev/null && exit 255
+exit $code
+""" % net)
+    os.chmod(os.path.join(net, "ssh"), 0o755)
+
+    def machine(who):
+        env = dict(os.environ, HOME=os.path.join(net, who),
+                   PATH=net + os.pathsep + os.environ["PATH"])
+        env.pop("MEMORY_DIR", None)
+        return env
+
+    def on(who, *args):
+        return subprocess.run(
+            [sys.executable, os.path.join(net, who, ".optmem", "memo")]
+            + list(args), env=machine(who), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding="utf-8")
+
+    def flag(name):
+        open(os.path.join(net, name), "w").close()
+
+    pointer = os.path.join(net, "a", ".optmem", "memory")
+    r = on("a", "init", "me@hub")
+    check(r.returncode == 1 and "No memory at" in r.stderr
+          and not os.path.exists(pointer), "joined a host with no memory")
+    on("hub", "init")
+    for who in ("a", "b"):
+        r = on(who, "init", "me@hub")
+        check(r.returncode == 0 and "Found" in r.stdout
+              and "## Memory" in r.stdout, "join failed: " + r.stderr)
+    check(open(pointer).read() == "me@hub\n", "the pointer names another host")
+    check(on("a", "init").returncode == 0, "init is not safe to run again")
+    r = on("hub", "init", "me@elsewhere")
+    check(r.returncode == 1 and "already holds" in r.stderr,
+          "a pointer replaced a memory")
+    r = on("c", "init", "-oProxyCommand=id")
+    check(r.returncode == 1 and "not an ssh host" in r.stderr,
+          "an ssh option passed for a host")
+    r = on("c", "wake")
+    check(r.returncode == 1 and "No memory at" in r.stderr,
+          "a machine that never joined has a memory")
+
+    nasty = "it's \"q\" $HOME `id` $(id) \\n ; | * \u2192 --help"
+    check("Saved as #0." in on("a", "note", nasty).stdout, "a remote note failed")
+    check(on("b", "recall", "it's").stdout.split(" ", 2)[2].startswith(nasty + "\n"),
+          "a memory changed on its way to the host and back")
+    r = on("b", "note", "from b")
+    check("Saved as #1." in r.stdout and nap_id(r.stdout) == "0-1",
+          "two machines do not share one id sequence:\n" + r.stdout)
+    check("0-1 saved." in on("a", "nap", "0-1", "both").stdout
+          and on("b", "zoom", "0-1").stdout.count("\n") == 2,
+          "two machines do not share one tree")
+    r = on("a", "note", "")
+    check(r.returncode == 1 and "Empty" in r.stderr, "a refusal lost its exit code")
+    r = on("a", "import", "/etc/passwd")
+    check(r.returncode == 1 and "holds the memory" in r.stderr,
+          "another machine made the host open a path")
+
+    flag("busy")   # the connection drops before the command runs
+    check("Saved as #2." in on("a", "note", "knocked twice").stdout,
+          "a dropped connection was not retried")
+    flag("lossy")  # it drops after: saved, but the reply never came
+    check("Saved as #3." in on("a", "note", "said twice").stdout,
+          "a retry after a lost reply has another id")
+    check("Found ~/.optmem/memory: 4 memories." in on("hub", "init").stdout,
+          "a retry became a second memory")
+    with open(os.path.join(net, "hub", ".optmem", "memory", "LOG.txt"), "r+b") as f:
+        rec = f.read(cli.LOG_REC)
+        f.seek(0)
+        f.write(b"\xff" * cli.LOG_REC)
+        f.flush()
+        check("Saved as #3." in on("a", "note", "said twice").stdout,
+              "a corrupt record stopped a note")
+        f.seek(0)
+        f.write(rec)
+    flag("down")
+    for cmd in (["wake"], ["note", "lost"]):
+        r = on("a", *cmd)
+        check(r.returncode == 1 and "Cannot reach your memory on me@hub" in r.stderr,
+              "an unreachable host went unreported: " + r.stderr)
+    os.remove(os.path.join(net, "down"))
+
+    ps = [subprocess.Popen(
+        [sys.executable, "-c",
+         "import subprocess, sys\nfor i in range(10): subprocess.run("
+         "[sys.executable] + sys.argv[1:3] + [sys.argv[3] + str(i)], check=True)",
+         os.path.join(net, who, ".optmem", "memo"), "note", "%s%d-" % (who, k)],
+        env=machine(who), stdout=subprocess.DEVNULL)
+        for who in ("hub", "a", "b") for k in range(2)]
+    check(all([p.wait() == 0 for p in ps]), "a parallel remote note failed")
+    got = [on("b", "recall", r"^#\d+ \S+ (hub|a|b)\d-\d$").stdout]
+    check("60 matches." in got[0], "parallel machines lost or repeated a memory")
+    check([int(l[1:].split()[0]) for l in got[0].splitlines()[:-1]]
+          == list(range(4, 64)), "parallel machines were handed bad ids")
+    shutil.rmtree(net)
+
 shutil.rmtree(d2)
 shutil.rmtree(d)
 print("\n%d passed, %d failed" % (ok, fail))

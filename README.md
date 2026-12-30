@@ -16,10 +16,13 @@ update.
 
 The tool lands at `~/.optmem/memo`; put `~/.optmem` on `PATH` to type `memo`.
 
+More than one computer? See [Several machines](#several-machines).
+
 ## Commands
 
 | | |
 |---|---|
+| `memo init [host]` | create the memory, or join the one on an ssh host |
 | `memo wake` | read the memory — the first command of every session |
 | `memo note "..."` | record one memory: one line, up to 280 bytes |
 | `memo nap` | answer the merges that came due |
@@ -54,7 +57,41 @@ recomputed.
 Records are fixed width, so position *is* identity and every lookup is one
 seek. At a million memories (608 MB), `wake` takes 0.03s.
 
-Set `$MEMORY_DIR` to keep `memory/` elsewhere — a synced folder, a git repo.
+Set `$MEMORY_DIR` to keep `memory/` elsewhere. Do not let two machines write to
+copies of it, through a synced folder or a git repo: a memory's position is its
+identity, so a merge loses memories or puts summaries on the wrong ones.
+
+## Several machines
+
+One machine holds the memory, and the others run `memo` on it over ssh. Pick one
+that is always on, and install OptMem there as above. Then, on each other machine:
+
+```sh
+ssh me@host true    # must work without asking anything
+curl -fsSL https://raw.githubusercontent.com/VictorTaelin/OptMem/main/install.sh | sh -s -- me@host
+```
+
+Every command works as before, and all machines share one memory. There,
+`~/.optmem/memory` is a file that names the host. If the installer says the
+machine already holds a memory, move `~/.optmem/memory` away and run it again:
+two memories are not merged.
+
+- **Offline**: with the host out of reach, `memo` retries for 10 seconds and then
+  fails. Nothing is queued. A repeated note is saved once.
+- **Backup**: the host has the only live copy. Copy its `memory/` somewhere else
+  from time to time; a copy nobody writes to is safe.
+- **Updates**: update every machine, the host first.
+- **Dates** are the host's. If it runs on another time zone, set `TZ` as below.
+
+To give a machine the memory and nothing else, make it a key of its own, and put
+this before the key in the host's `~/.ssh/authorized_keys`:
+
+```
+restrict,command="TZ=America/New_York ~/.optmem/memo serve" ssh-ed25519 AAAA...
+```
+
+That key can read every memory, add new ones and drop summaries. It cannot edit
+the log or open a shell.
 
 ## The prompt
 
@@ -99,7 +136,7 @@ two halves, down to the raw memories.
 
 ### If you're a subagent: skip everything above
 
-Parallel sessions on this machine are all you, and may all write memories.
+Parallel sessions, on any machine, are all you, and may all write memories.
 A subagent is not: it must never run `memo`, because it cannot judge what
 is already known, and its notes would arrive duplicated and incorrectly.
 When you spawn one, write: `You are a subagent. Don't run memo.`
