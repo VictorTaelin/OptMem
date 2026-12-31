@@ -20,3 +20,8 @@ python memo wake
 ```
 Concurrency: 8 parallel `memo note` processes writing 1600 memories
 resulted in 1600/1600 records persisted (lock verified).
+
+## Several machines
+A Windows machine can join a memory held elsewhere (`python memo init me@host`)
+with the OpenSSH client that ships with Windows. The host itself must have a
+POSIX shell. This path is untested on Windows.

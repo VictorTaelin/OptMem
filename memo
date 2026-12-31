@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """OptMem: a permanent, append-only memory for AI agents.
 
-  {memo} init             create this memory; print the setup block.
+  {memo} init [host]      create this memory, or join the one on an ssh host.
   {memo} wake [part [T]]  read your memory. Run first, every session.
   {memo} note "..."       record one memory: one short line.
   {memo} nap [id "..."]   do the pending compressions.
@@ -16,13 +16,17 @@ See github.com/VictorTaelin/OptMem.
 """
 
 import datetime
+import json
 try:
     import fcntl
 except ImportError:
     fcntl = None  # Windows has no fcntl; we fall back to msvcrt below
 import os
+import random
 import re
+import subprocess
 import sys
+import time
 from collections import deque
 
 
@@ -63,6 +67,8 @@ PART_CHARS = KNOBS["PART_CHARS"][0]
 PART_LINES = KNOBS["PART_LINES"][0]
 
 RAW_MAX = 16  # blocks up to this many memories compress from the raw log
+
+PATIENCE = 10  # seconds a machine keeps retrying to reach the memory's host
 
 
 # Records are FIXED WIDTH, so a memory or a block is found by seeking to its
@@ -135,6 +141,56 @@ def cover(T, budget):
 
 def memory_dir():
     return os.path.expanduser(os.environ.get("MEMORY_DIR") or "~/.optmem/memory")
+
+
+def hub(d):
+    """The ssh host that holds this memory, or None if it is here. A memory
+    is a directory; where a FILE stands in its place, that file names the
+    host. One path cannot be both, so a machine never has two memories."""
+    if not os.path.isfile(d):
+        return None
+    with open(d, encoding="utf-8", errors="replace") as f:
+        host = f.read(1000).strip()
+    if not is_host(host):
+        die("%s: Not a directory, nor a file that names one ssh host."
+            % pretty(d))
+    return host
+
+
+def is_host(s):
+    """ssh would read a host that starts with a dash as an option, and an
+    option can run a command."""
+    return re.fullmatch(r"[^\s-]\S*", s) is not None
+
+
+def forward(host, args):
+    """Run this command on the memory's host; return its exit code. The
+    request travels on stdin, never on a command line, so no shell parses a
+    memory, and an ssh key can be locked to this one fixed command. `me`
+    makes the reply name the tool as THIS machine types it."""
+    cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+           "-o", "ServerAliveInterval=5", host, "~/.optmem/memo serve"]
+    req = json.dumps({"me": ME, "args": args}).encode()
+    start, wait = time.time(), 0.5
+    while True:
+        try:
+            r = subprocess.run(cmd, input=req, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
+        except FileNotFoundError:
+            die("This memory is on %s, and this machine has no ssh." % host)
+        # 255 is ssh's own failure; the tool exits 0 or 1. sshd drops
+        # connections at random when many sessions knock at once, so knock
+        # again, at a scattered moment. Repeating a command is safe.
+        if r.returncode != 255 or time.time() - start > PATIENCE:
+            break
+        time.sleep(wait * (0.5 + random.random()))
+        wait *= 2
+    sys.stdout.write(r.stdout.decode(errors="replace"))
+    sys.stderr.write(r.stderr.decode(errors="replace"))
+    if r.returncode == 255:
+        die("Cannot reach your memory on %s. Run the same command again "
+            "later: a repeated note is saved once." % host)
+    return r.returncode
 
 
 def store():
@@ -332,14 +388,26 @@ def locked(d):
     return lock
 
 
-def log_append(d, items):
+def log_append(d, items, once=False):
     """Append memories, items = [(date, text)]. The only way LOG.txt ever
     changes. Ids are assigned INSIDE the lock: two sessions noting at the same
-    moment must not be handed the same id. Returns the first id used."""
+    moment must not be handed the same id. Returns the first id used.
+
+    With `once`, a memory that was just saved is not saved again: its id is
+    returned. A reply can be lost on the network after the write, and the
+    retry must not become a second memory."""
     lock = locked(d)
     try:
         repair(log_path(d), LOG_REC)
         base = log_len(d)
+        if once:
+            # compared as bytes: a corrupt record must not stop a new memory
+            with open(log_path(d), "rb") as f:
+                for i in range(max(0, base - 16), base):
+                    f.seek(i * LOG_REC)
+                    if f.read(LOG_REC) == pad("#%d %s %s" % (i, *items[0]),
+                                              LOG_REC):
+                        return i
         with open(log_path(d), "ab") as f:
             for k, (date, text) in enumerate(items):
                 f.write(pad("#%d %s %s" % (base + k, date, text), LOG_REC))
@@ -520,6 +588,9 @@ learn about their life (even indirectly), any event of lasting effect.
 
 Do not register redundant memories.
 
+Several machines may share your memory. If a fact holds on only one, such as
+a local path or an install, name that machine, as `hostname` prints it.
+
 If `{memo} note` asks a compression: do it before your next action.
 
 Never edit or delete anything under `{data}`: the tool manages it.
@@ -535,7 +606,7 @@ two halves, down to the raw memories.
 
 ### If you're a subagent: skip everything above
 
-Parallel sessions on this machine are all you, and may all write memories.
+Parallel sessions, on any machine, are all you, and may all write memories.
 A subagent is not: it must never run `memo`, because it cannot judge what
 is already known, and its notes would arrive duplicated and incorrectly.
 When you spawn one, write: `You are a subagent. Don't run memo.`
@@ -546,9 +617,26 @@ def cmd_init(d, args):
     """The one command that may create the memory directory, and the whole
     setup: make the store, write the size knobs, print the block the user
     pastes into their agent's instruction file. Re-running it is safe: it
-    only ever creates what is missing, and never rewrites what is there."""
-    if args:
-        die("usage: %s init" % ME)
+    only ever creates what is missing, and never rewrites what is there.
+
+    With a host, the memory is the one that host holds: nothing is created
+    here but the file that names it, and only once the host has answered."""
+    if len(args) > 1:
+        die("usage: %s init [host]" % ME)
+    if args and os.path.isdir(d):
+        die("%s already holds a memory. Move it away to join another."
+            % pretty(d))
+    if args and not is_host(args[0]):
+        die("'%s' is not an ssh host." % args[0])
+    host = args[0] if args else hub(d)
+    if host:
+        code = forward(host, ["init"])
+        if code:
+            sys.exit(code)
+        os.makedirs(os.path.dirname(os.path.abspath(d)), exist_ok=True)
+        with open(d, "w", encoding="utf-8") as f:
+            f.write(host + "\n")
+        return
     fresh = not os.path.isdir(d)
     os.makedirs(os.path.join(d, "TREE"), exist_ok=True)
     open(log_path(d), "a").close()
@@ -656,7 +744,8 @@ def cmd_note(d, args):
         die("usage: %s note \"<one line, at most %d bytes>\""
             % (ME, ENTRY_CHARS))
     text = check(args[0])
-    i = log_append(d, [(datetime.date.today().isoformat(), text)])
+    i = log_append(d, [(datetime.date.today().isoformat(), text)],
+                   once=True)
     print("Saved as #%d." % i)
     nap = next_nap(d, i + 1)
     if nap:
@@ -823,9 +912,25 @@ def cmd_import(d, args):
         print("%s pending. Run: %s nap" % (plural(n, "compression"), ME))
 
 
+def cmd_serve(d, args):
+    """The host's end of forward(): one request on stdin, one reply. `import`
+    is refused: it opens a path, and the path is on the other machine."""
+    global ME
+    try:
+        req = json.load(sys.stdin)
+        ME, args = req["me"], req["args"]
+        cmd = args[0]
+    except (ValueError, KeyError, TypeError, IndexError):
+        die("serve answers the memo of another machine. You want: %s wake" % ME)
+    if cmd not in COMMANDS or cmd in ("import", "serve"):
+        die("Run `memo %s` on the machine that holds the memory." % cmd)
+    COMMANDS[cmd](d, args[1:])
+
+
 COMMANDS = {"init": cmd_init, "wake": cmd_wake, "note": cmd_note,
             "nap": cmd_nap, "recall": cmd_recall, "zoom": cmd_zoom,
-            "forget": cmd_forget, "config": cmd_config, "import": cmd_import}
+            "forget": cmd_forget, "config": cmd_config, "import": cmd_import,
+            "serve": cmd_serve}
 
 
 def main():
@@ -845,6 +950,9 @@ def main():
         if cmd == "init":
             cmd_init(memory_dir(), sys.argv[2:])
             return
+        host = hub(memory_dir())
+        if host:
+            sys.exit(forward(host, sys.argv[1:]))
         d = store()
         config(d)
         COMMANDS[cmd](d, sys.argv[2:])
